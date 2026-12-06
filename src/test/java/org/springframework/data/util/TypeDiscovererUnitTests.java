@@ -21,6 +21,7 @@ import java.lang.reflect.Method;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
@@ -34,7 +35,10 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.beans.factory.annotation.Autowire;
 import org.springframework.core.ResolvableType;
 import org.springframework.data.geo.GeoResults;
+import org.springframework.data.mapping.PropertyPath;
+import org.springframework.data.mapping.PropertyReferenceException;
 import org.springframework.data.repository.Repository;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.util.ReflectionUtils;
 
 /**
@@ -378,6 +382,59 @@ public class TypeDiscovererUnitTests {
 		assertThat(domainType.isAssignableFrom(actualType)).isTrue();
 	}
 
+	@Test // GH-3500
+	void superclassFieldsDoNotHideSubclassFields() {
+
+		TypeDiscoverer<?> discoverer = TypeDiscoverer.ofCached(ResolvableType.forClass(TheOne.class));
+
+		assertThat(discoverer.getProperty("theOne").getType()).isEqualTo(String.class);
+	}
+
+	@Test // GH-3492
+	void lookupOfUnknownPropertiesDoesNotRetainPropertyNames() {
+
+		TypeDiscoverer<?> discoverer = new TypeDiscoverer<>(ResolvableType.forClass(Person.class));
+
+		assertThat(discoverer.getProperty("addresses")).isNotNull();
+
+		Set<String> knownProperties = new HashSet<>(getDiscoveredProperties(discoverer).keySet());
+
+		for (int i = 0; i < 10_000; i++) {
+			assertThat(discoverer.getProperty("attackerSupplied" + i)).isNull();
+		}
+
+		assertThat(getDiscoveredProperties(discoverer).keySet()) //
+				.containsExactlyInAnyOrderElementsOf(knownProperties) //
+				.doesNotContain("attackerSupplied0", "attackerSupplied9999");
+	}
+
+	@Test // GH-3492
+	void failedPropertyPathResolutionDoesNotRetainPropertyNames() {
+
+		TypeInformation<?> type = TypeInformation.of(Person.class);
+
+		assertThat(PropertyPath.from("addresses", type)).isNotNull();
+
+		Set<String> knownProperties = new HashSet<>(getDiscoveredProperties((TypeDiscoverer<?>) type).keySet());
+
+		for (int i = 0; i < 1_000; i++) {
+
+			String source = "attackerSuppliedProperty" + i;
+
+			assertThatExceptionOfType(PropertyReferenceException.class) //
+					.isThrownBy(() -> PropertyPath.from(source, type));
+		}
+
+		assertThat(getDiscoveredProperties((TypeDiscoverer<?>) type).keySet()) //
+				.containsExactlyInAnyOrderElementsOf(knownProperties) //
+				.doesNotContain("attackerSuppliedProperty0", "attackerSupplied", "attacker");
+	}
+
+	@SuppressWarnings("unchecked")
+	private static Map<String, TypeInformation<?>> getDiscoveredProperties(TypeDiscoverer<?> discoverer) {
+		return ((Lazy<Map<String, TypeInformation<?>>>) ReflectionTestUtils.getField(discoverer, "fields")).get();
+	}
+
 	class Person {
 
 		Addresses addresses;
@@ -485,6 +542,16 @@ public class TypeDiscovererUnitTests {
 	static abstract class SomeType<Self extends SomeType<Self>> {
 
 	}
+
+	static class SuperclassWithProperties {
+		private CharSequence theOne;
+		private String theOther;
+	}
+
+	class TheOne extends SuperclassWithProperties {
+		private String theOne;
+	}
+
 
 	@SuppressWarnings("rawtypes")
 	interface RepoWithRawGenerics extends Repository<SomeType, SomeType> {
