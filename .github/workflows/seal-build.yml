@@ -1,0 +1,88 @@
+# Sealed build: mirrors the upstream Jenkinsfile stages "test: baseline (main)"
+# (Java 17) and "test: baseline (next)" (Java 21), which run
+#   ./mvnw -s settings.xml clean dependency:list verify -Dsort -B -U
+# The release jar is uploaded from the Java 17 leg (main baseline).
+name: Seal Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Surefire -Dtest selector; empty runs the full suite'
+        required: false
+        default: ''
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ['17', '21']
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK ${{ matrix.java }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+
+      - name: Build and test
+        env:
+          # Develocity extension: no build scans, no local/remote goal cache, so
+          # surefire always executes instead of restoring results from cache.
+          MAVEN_ARGS: -Dgradle.scan.disabled=true -Dgradle.cache.local.enabled=false -Dgradle.cache.remote.enabled=false
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./mvnw -s settings.xml clean dependency:list verify -Dsort -B -U $MAVEN_ARGS -Dtest='${{ inputs.test-filter }}' -Dsurefire.failIfNoSpecifiedTests=false
+          else
+            ./mvnw -s settings.xml clean dependency:list verify -Dsort -B -U $MAVEN_ARGS
+          fi
+
+      - name: Test summary and skipped tests
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, re, xml.etree.ElementTree as ET
+          from collections import defaultdict
+          # Upstream assumeThat(...) calls whose AssumptionViolatedException carries
+          # an empty message; the reason is the assumption in the test source.
+          KNOWN = {
+              'org.springframework.data.util.KotlinReflectionUtilsUnitTests':
+                  'upstream @BeforeEach assumeThat(Version.javaVersion()).isLessThan("9.0") - runs only on Java 8',
+              'org.springframework.data.querydsl.binding.QuerydslPredicateBuilderUnitTests':
+                  'upstream assumeThat(javaVersion).startsWith("1.8") - "QueryDSL isn\'t Java 11 ready" (querydsl#2151)',
+              'org.springframework.data.mapping.model.ClassGeneratingPropertyAccessorFactoryTests':
+                  'upstream assumeThat(propertyName).isNotEmpty() - parameter row for a bean with no property to set/get',
+          }
+          total = fail = err = skip = 0
+          by_reason = defaultdict(list)
+          for f in sorted(glob.glob('target/surefire-reports/TEST-*.xml')):
+              r = ET.parse(f).getroot()
+              total += int(r.get('tests', 0)); fail += int(r.get('failures', 0))
+              err += int(r.get('errors', 0)); skip += int(r.get('skipped', 0))
+              for tc in r.iter('testcase'):
+                  s = tc.find('skipped')
+                  if s is not None:
+                      cls = tc.get('classname')
+                      msg = (s.get('message') or '').strip()
+                      if msg.endswith('AssumptionViolatedException:'):
+                          msg = ''
+                      reason = msg or KNOWN.get(cls, 'no reason reported by surefire')
+                      name = re.sub(r'\(.*\)', '', tc.get('name'))
+                      by_reason[reason].append(f"{cls.rsplit('.', 1)[-1]}#{name}")
+          print(f"SUREFIRE SUMMARY: tests={total} passed={total - fail - err - skip} failures={fail} errors={err} skipped={skip}")
+          for reason, tests in by_reason.items():
+              print(f"SKIPPED ({len(tests)}) [{reason}]: {', '.join(tests)}")
+          EOF
+
+      - name: Upload jar
+        if: matrix.java == '17'
+        uses: actions/upload-artifact@v4
+        with:
+          name: spring-data-commons-jar
+          path: target/spring-data-commons-3.3.1.jar
+          if-no-files-found: error
